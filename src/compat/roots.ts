@@ -11,6 +11,7 @@
 import { access } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
+import { expandHome } from '../baseline.js'
 import type { ResolvedConfig, RootSpec } from './types.js'
 
 export const DEFAULT_RANKS = {
@@ -75,13 +76,16 @@ export async function resolveRoots(config: ResolvedConfig, cwd: string | undefin
   }
 
   for (const dir of config.extraDirs) {
-    roots.push({ path: resolve(dir.path), source: dir.label, rank: dir.rank, kind: 'extra' })
+    // 与主入口的 extraRoots 一致：支持 ~ 前缀（主入口 fs-scan.ts 同款展开）。
+    // 旧实现只 resolve 不展开，用户写 ~/.claude/skills 会得到字面 ~ 目录且
+    // ENOENT 静默 absent——配置"生效了"实际扫了个空。
+    roots.push({ path: resolve(expandHome(dir.path)), source: dir.label, rank: dir.rank, kind: 'extra' })
   }
 
   const claude = config.sources.claude
   if (claude.enabled) {
     roots.push({
-      path: resolve(claude.root ?? join(home, '.claude', 'skills')),
+      path: resolve(expandHome(claude.root ?? join(home, '.claude', 'skills'))),
       source: 'claude-code',
       rank: claude.rank ?? DEFAULT_RANKS.claudeUser,
       kind: 'user',
@@ -90,7 +94,7 @@ export async function resolveRoots(config: ResolvedConfig, cwd: string | undefin
   const codex = config.sources.codex
   if (codex.enabled) {
     roots.push({
-      path: resolve(codex.root ?? join(home, '.codex', 'skills')),
+      path: resolve(expandHome(codex.root ?? join(home, '.codex', 'skills'))),
       source: 'codex',
       rank: codex.rank ?? DEFAULT_RANKS.codexUser,
       kind: 'user',
@@ -99,7 +103,7 @@ export async function resolveRoots(config: ResolvedConfig, cwd: string | undefin
   const zcode = config.sources.zcode
   if (zcode.enabled) {
     roots.push({
-      path: resolve(zcode.root ?? join(home, '.zcode', 'skills')),
+      path: resolve(expandHome(zcode.root ?? join(home, '.zcode', 'skills'))),
       source: 'zcode',
       rank: zcode.rank ?? DEFAULT_RANKS.zcodeUser,
       kind: 'user',

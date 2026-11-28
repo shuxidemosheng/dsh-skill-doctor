@@ -1169,7 +1169,16 @@ export function registerInstallGate(
         `skill-doctor: install gate could not inspect ${spec} (${gate.problem ?? 'unknown'}); installing without inspection`,
       )
     }
-    return original.call(manager, spec, options)
+    // 用门禁解析出的精确版本与实际取包源（对齐 /install 路径的写法）：dist-tag
+    // （如 foo@next）在审与装之间重新解析可能拿到不同版本，审 A 装 B 就失去了
+    // 意义。caller 传来的 options 不能覆盖这两项——否则审计口径与安装口径又会
+    // 分叉。
+    const callerOptions = (options ?? {}) as Record<string, unknown>
+    return original.call(manager, gate.installSpec, {
+      ...callerOptions,
+      saveExact: true,
+      ...gate.registry.length === 0 ? {} : { registry: gate.registry },
+    })
   }
 
   manager.installBundle = wrapped

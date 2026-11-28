@@ -38,6 +38,10 @@ export interface ParsedFrontmatter {
  * 因此块标量（>- / |）与嵌套 map 都能正确解析。
  */
 export function splitFrontmatter(raw: string): ParsedFrontmatter | undefined {
+  // 与官方解析器（scanner/frontmatter.ts 的 parseFrontmatter）对齐剥 BOM：
+  // 同一份带 BOM 的外来技能，"挂载"（这里）与"体检"（主扫描器剥 BOM 后只报
+  // SD013、不阻止解析）两侧要给出一致结论，而不是一边能用一边报 invalid。
+  raw = raw.startsWith('\uFEFF') ? raw.slice(1) : raw
   const firstLineEnd = raw.indexOf('\n')
   if (firstLineEnd < 0) return undefined
   const firstLine = raw.slice(0, firstLineEnd).replace(/\r$/, '')

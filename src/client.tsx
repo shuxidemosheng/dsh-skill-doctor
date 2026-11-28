@@ -10,7 +10,7 @@
  * 3. **状态放在模块级 store**：常驻条挂在槽位里，浮层挂在 body 上（避免被
  *    overflow 裁掉），两个 React 根用 `useSyncExternalStore` 共享同一份状态。
  */
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
 import { createRoot } from 'react-dom/client'
 import { MODES, templateOf, type ModeChip } from './modes.js'
 import { registerTriggerSource } from './source.js'
@@ -46,6 +46,16 @@ interface SlotProps {
   readonly useChat?: <T>(selector: (snapshot: unknown) => T) => T
 }
 
+type UseChatHook = NonNullable<SlotProps['useChat']>
+
+/**
+ * useChat 缺席时的占位：永远返回 undefined。
+ * 占位本身不含任何 hook，"真 hook ↔ 占位"两种形态下 hook 计数都恒定；
+ * 中途"真→假"翻转仍会崩（React 按 hook 调用顺序对账），那是宿主行为变化，
+ * 这里只保证"从未提供"的部署稳态运行。
+ */
+const stubUseChat: UseChatHook = ((_selector: (snapshot: unknown) => unknown) => undefined) as UseChatHook
+
 /** 浮层里最多列多少条；再多就滚，避免面板无上限变长。 */
 const MAX_VISIBLE = 20
 
@@ -58,9 +68,11 @@ const BAR_ID = 'skill-doctor-activity-bar'
 // ---------- 模块级状态（两个 React 根共享） ----------
 
 let entries: ActivityEntry[] = []
+// —— 以下 UI 状态刻意跨会话保留：面板是全局入口，不是会话域，换会话不复位 ——
 /** 当前选中的功能模式；null 表示没选。 */
 let activeMode: string | null = null
-/** 点 chip 之后的反馈（写入成功 / 已复制 / 失败原因），显示在条上一行。 */
+/** 点 chip 之后的反馈（写入成功 / 已复制 / 失败原因），显示在条上一行。
+ *  例外：会话边界清空（旧会话的"已填入"提示带到新会话没有意义），见 pushActivity。 */
 let modeFeedback: string | null = null
 let panelOpen = false
 let panelTab: 'activity' | 'usage' | 'modes' = 'modes'
@@ -100,27 +112,59 @@ function storageOf(): Storage | undefined {
   return typeof localStorage === 'undefined' ? undefined : localStorage
 }
 
+/** entries 目前属于哪个会话（'' = 空）。会话边界自愈的关键不变量，见 pushActivity。 */
+let entriesScope = ''
+/** 最近一次收编的解析结果：会话边界上用它识别"滞后一帧的旧快照"。 */
+let lastAccepted: readonly ActivityEntry[] | undefined
+
 /**
- * 把新解析出的活动并进 store。
+ * 把新解析出的活动并进 store，返回 store 是否发生了变化。
+ *
+ * 会话边界不变量：**entries 必须属于当前会话**。sessionId 与快照是两个独立
+ * 数据源，宿主可能分两次 commit（id 先到、快照后到）——旧实现里边界被滞后
+ * 一帧的旧快照消费掉：currentScope 已翻转、entries 还是旧会话内容，之后的
+ * 正常快照 changedScope=false，mergeActivity 又"保留旧的"，旧条目就此串显进
+ * 新会话。现在由 entriesScope 不变量自愈：scope 对不上就先清场；本份解析若
+ * 与旧会话最后一次收编的是同一个对象（= 滞后快照），不收编，等真实快照。
  * @param next - 本次快照解析结果。
  * @param sessionId - 会话 id；变了就清空，避免上一个会话的调用留在面板上。
  */
-function pushActivity(next: readonly ActivityEntry[], sessionId: string | undefined): void {
+function pushActivity(next: readonly ActivityEntry[], sessionId: string | undefined): boolean {
   const scope = sessionId ?? ''
-  const changedScope = scope !== currentScope
-  currentScope = scope
+  if (scope !== currentScope || entriesScope !== scope) {
+    countedCallIds.clear()
+    entries = []
+    currentScope = scope
+    entriesScope = scope
+    // 旧会话的"已填入输入框"反馈不跨会话残留；其余 UI 状态刻意全局（见声明处）。
+    modeFeedback = null
+    // 换会话要写跨会话统计：记录新会话 id（重复记幂等）。
+    if (scope !== '' && usage.sessions[scope] !== true) {
+      usage = recordSession(usage, scope)
+      saveUsage(storageOf(), usage)
+    }
+    if (next !== lastAccepted) acceptInto(next, sessionId)
+    emit()
+    return true
+  }
+  // 同一会话内的重复推送（React StrictMode 双跑等）：同一解析对象不再收编。
+  if (next === lastAccepted) return false
+  return acceptInto(next, sessionId)
+}
+
+/** 把一份解析结果合并进 entries（调用方保证 scope 一致）。 */
+function acceptInto(next: readonly ActivityEntry[], sessionId: string | undefined): boolean {
   const known = new Set(countedCallIds)
-  const merged = changedScope ? [...next] : mergeActivity(entries, next)
-  if (merged.length === entries.length && merged.every((entry, index) => entry === entries[index])) return
+  const merged = mergeActivity(entries, next)
+  const changed = merged.length !== entries.length
+    || merged.some((entry, index) => entry !== entries[index])
+  lastAccepted = next
+  if (!changed) return false
   entries = merged
 
   // 跨会话统计：只数“第一次见到”的调用，同一 callId 在窗口里反复出现不重复计。
-  let changedUsage = false
-  if (changedScope && scope !== '' && usage.sessions[scope] !== true) {
-    usage = recordSession(usage, scope)
-    changedUsage = true
-  }
   const fresh = merged.filter(entry => !known.has(entry.callId))
+  let changedUsage = false
   for (const entry of fresh) countedCallIds.add(entry.callId)
   for (const name of skillLoadNames(fresh)) {
     usage = recordSkillLoad(usage, name, sessionId)
@@ -128,6 +172,7 @@ function pushActivity(next: readonly ActivityEntry[], sessionId: string | undefi
   }
   if (changedUsage) saveUsage(storageOf(), usage)
   emit()
+  return true
 }
 
 let currentScope: string | undefined
@@ -177,7 +222,9 @@ function tryServiceInsert(text: string, sessionId: string | undefined, ctx: unkn
       get?: (name: string) => unknown
     } | undefined
     if (holder === undefined) return false
-    const sessions = holder.sessions ?? (holder.get?.('sessions') as { scope?: (id: string) => unknown } | undefined)
+    // cordis 4：服务未 provide 时属性访问直接 throw（外层 catch 会兜住，但那样
+    // 软查询兜底分支永远走不到）。ctx.get() 全程软查询——以它打头。
+    const sessions = (holder.get?.('sessions') ?? holder.sessions) as { scope?: (id: string) => unknown } | undefined
     if (sessions === undefined || typeof sessions.scope !== 'function' || sessionId === undefined) return false
     const scope = sessions.scope(sessionId) as {
       get?: (name: string) => unknown
@@ -233,6 +280,10 @@ function tryDomInsert(text: string): boolean {
     const notPrevented = target.dispatchEvent(event)
     if (!notPrevented) return true
     if ((target.textContent ?? '') !== before) return true
+    // 已知残余风险：对"不 preventDefault 但异步接管"的编辑器，这里的同步检查
+    // 看不到变化、会补一刀 execCommand，理论上与编辑器的异步插入双写。同步
+    // 手段探测不了异步接管，主流同步接管编辑器已被上面的 preventDefault 检查
+    // 覆盖，这条窄路径的双写风险接受。
     document.execCommand('insertText', false, text)
     return true
   } catch {
@@ -243,9 +294,13 @@ function tryDomInsert(text: string): boolean {
 /** 剪贴板兜底；环境不支持时静默（反馈行里仍然有完整模板可复制）。 */
 function copyToClipboard(text: string): void {
   try {
-    void navigator.clipboard?.writeText(text)
+    // writeText 返回 Promise：权限拒绝走 rejection 路径，try/catch 接不到，
+    // 必须 .catch——否则 unhandled rejection。
+    navigator.clipboard?.writeText(text).catch(() => {
+      /* 无剪贴板权限：模板已经显示在反馈行里 */
+    })
   } catch {
-    /* 无剪贴板权限：模板已经显示在反馈行里 */
+    /* API 同步抛错（环境不支持）：同上，反馈行里有完整模板 */
   }
 }
 
@@ -318,6 +373,9 @@ function endDrag(): void {
   if (dragState === undefined) return
   dragState = undefined
   if (panelPos !== undefined) savePanelPosition(storageOf(), panelPos)
+  // 不 emit 的话标题栏 cursor 会卡在 grabbing（渲染读的是模块级 dragState，
+  // 全靠 emit 驱动重渲染）。
+  emit()
 }
 
 /** 双击标题：回到默认位置（居中偏下）并清掉记住的坐标。 */
@@ -375,20 +433,20 @@ const mutedStyle = { opacity: 0.6, fontVariantNumeric: 'tabular-nums' as const }
  * @param props - 槽位 props。
  */
 function ActivityBar(props: SlotProps): JSX.Element {
-  // useChat 由会话槽位保证注入；写成同一个条件分支，保证 hook 顺序稳定。
-  const snapshot = typeof props.useChat === 'function'
-    ? props.useChat((value: unknown) => value)
-    : undefined
+  // 无条件调用（hook 调用顺序必须恒定）：宿主提供了就走真订阅，没有就用占位。
+  // 旧写法 `props.useChat ? ... : ...` 是条件调用，违反 rules-of-hooks——宿主
+  // prop 形态变化时会触发 "Rendered more hooks" 崩溃。
+  const useChatHook: UseChatHook = props.useChat ?? stubUseChat
+  const snapshot = useChatHook((value: unknown) => value)
   const parsed = useMemo(() => collectActivity(snapshot), [snapshot])
 
   const open = useSyncExternalStore(subscribe, () => panelOpen, () => panelOpen)
   const [tick, setTick] = useState(0)
-  const scopeRef = useRef<string | undefined>(props.sessionId)
 
   useEffect(() => {
-    if (scopeRef.current !== props.sessionId) scopeRef.current = props.sessionId
-    pushActivity(parsed, props.sessionId)
-    setTick(value => value + 1)
+    // 只有 store 真的变化才重渲染（旧实现每次快照更新无条件 setTick，
+    // 高频输入场景下白渲染）。
+    if (pushActivity(parsed, props.sessionId)) setTick(value => value + 1)
   }, [parsed, props.sessionId])
 
   useEffect(() => {
@@ -631,9 +689,7 @@ function ActivityOverlay(): JSX.Element | null {
 
   if (!open || !active) return null
 
-  const stats = summarize(entries)
   const visible = activityExpanded ? entries : recent(entries, MAX_VISIBLE)
-  const hidden = entries.length - visible.length
 
   return (
     <div
@@ -753,7 +809,11 @@ function ActivityOverlay(): JSX.Element | null {
 
       <div style={{ overflowY: 'auto', padding: '10px 14px 12px' }}>
         {panelTab === 'modes' ? (
-          <ModesView sessionId={currentScope === undefined ? undefined : currentScope} />
+          <ModesView
+            // 空 scope（会话 id 未到）不能传下去：tryServiceInsert 只挡 undefined，
+            // 空串会打成 sessions.scope('')。
+            sessionId={currentScope === undefined || currentScope === '' ? undefined : currentScope}
+          />
         ) : panelTab === 'usage' ? (
           <UsageView />
         ) : visible.length === 0 ? (
@@ -813,7 +873,7 @@ function ActivityOverlay(): JSX.Element | null {
             ) : null}
           </div>
           <div style={{ opacity: 0.55, marginTop: 2 }}>
-            更早于会话窗口的调用读不到；工具属于哪个插件 dsh 没有暴露，所以这里只能显示工具名。
+            更早于会话窗口的调用与结果都读不到（条目会就此定格为已完成）；工具属于哪个插件 dsh 没有暴露，所以这里只能显示工具名。
           </div>
         </div>
       ) : null}
@@ -821,9 +881,13 @@ function ActivityOverlay(): JSX.Element | null {
   )
 }
 
-/** 把浮层挂到 body；重复调用无副作用。 */
+/** 把浮层挂到 body；重复调用无副作用，宿主局部重载清掉宿主 div 后可重建。 */
 function ensureOverlay(): void {
-  if (overlayMounted || typeof document === 'undefined') return
+  if (typeof document === 'undefined' || document.body === null) return
+  // overlayMounted 为 true 但宿主 div 缺席（宿主清掉了 body 上的容器）时，
+  // 旧实现会永久跳过挂载——浮层就此消失而 bar 还在。探测到缺席就重建。
+  if (overlayMounted && document.getElementById(OVERLAY_HOST_ID) !== null) return
+  document.getElementById(OVERLAY_HOST_ID)?.remove()
   const host = document.createElement('div')
   host.id = OVERLAY_HOST_ID
   host.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:9998;'
@@ -838,6 +902,8 @@ function ensureOverlay(): void {
  */
 export function apply(ctx: { slots: { inject: (name: string, fn: () => void) => void; register: (options: Record<string, unknown>, component: unknown) => void } }): void {
   clientCtx = ctx
+  // —— 每一段独立兜底：客户端任一环节挂掉都不该让整条 entry 激活失败——
+  // 那会连会话页其余组件一起拖死（对齐 gate-entry 的 apply 纪律）。
   // 给 `/` 菜单加一组中文候选（引用源）。拿不到服务就算了，不影响面板与命令。
   try {
     registerTriggerSource(ctx)
@@ -845,12 +911,42 @@ export function apply(ctx: { slots: { inject: (name: string, fn: () => void) => 
     /* 客户端触发器服务不可用：只是少一组菜单候选 */
   }
   // 统计与面板位置都是纯客户端状态：宿主注入完成后立刻从 localStorage 恢复。
-  usage = loadUsage(storageOf())
-  panelPos = loadPanelPosition(storageOf())
-  ensureOverlay()
-  ctx.slots.inject('conversation.input.dock', () => {
-    ctx.slots.register({ name: 'conversation.input.dock', id: BAR_ID, order: 60 }, ActivityBar)
-  })
+  try {
+    usage = loadUsage(storageOf())
+    // 载入后按当前视口 clamp：窗口缩小 / 换显示器后，记住的坐标可能整体在
+    // 屏幕外（面板不可见时双击复位也够不着）。localStorage 原始值不动，
+    // 只在进入渲染路径前钳制。
+    const loadedPos = loadPanelPosition(storageOf())
+    panelPos = loadedPos === undefined
+      ? undefined
+      : clampPanelPosition(
+          loadedPos,
+          {
+            width: typeof window === 'undefined' ? 1280 : window.innerWidth,
+            height: typeof window === 'undefined' ? 800 : window.innerHeight,
+          },
+          // 与 ActivityOverlay 的 width: min(440px, …) / maxHeight: 340 对齐
+          { width: 440, height: 340 },
+        )
+  } catch {
+    /* 统计/位置恢复失败：面板用默认值 */
+  }
+  try {
+    ensureOverlay()
+  } catch {
+    /* 浮层挂载失败：bar 仍可用，浮层缺席 */
+  }
+  try {
+    ctx.slots.inject('conversation.input.dock', () => {
+      try {
+        ctx.slots.register({ name: 'conversation.input.dock', id: BAR_ID, order: 60 }, ActivityBar)
+      } catch {
+        /* 注册失败：面板缺席，不影响宿主其余部分 */
+      }
+    })
+  } catch {
+    /* 槽位注入不可用：面板缺席，不影响宿主其余部分 */
+  }
 }
 
 /**

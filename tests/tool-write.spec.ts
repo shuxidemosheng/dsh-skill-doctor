@@ -53,10 +53,23 @@ async function call(args: Record<string, unknown>, skill: SkillInput): Promise<s
 }
 
 describe('skill_doctor setDescription', () => {
+  it('returns a plan without writing on the first (unconfirmed) call', async () => {
+    const { skill, file } = skillAt('old short description')
+    const draft = '当用户说「分段引用」时使用本技能：为手稿补引文。'
+    const before = readFileSync(file, 'utf8')
+    const output = await call({ name: 'demo-skill', setDescription: draft }, skill)
+
+    // 1.5.0 两阶段协议：第一次调用只出计划，一个字节都不写。
+    expect(output).toContain('计划（未写入）')
+    expect(output).toContain('confirm: true')
+    expect(output).toContain('old short description')
+    expect(readFileSync(file, 'utf8')).toBe(before)
+  })
+
   it('writes the confirmed draft, backs up, and reports the closed loop', async () => {
     const { skill, file } = skillAt('old short description')
     const draft = '当用户说「分段引用」时使用本技能：为手稿补引文。'
-    const output = await call({ name: 'demo-skill', setDescription: draft }, skill)
+    const output = await call({ name: 'demo-skill', setDescription: draft, confirm: true }, skill)
 
     expect(output).toContain('已写入 description')
     expect(output).toContain('复诊对比')
@@ -67,7 +80,7 @@ describe('skill_doctor setDescription', () => {
   it('refuses an over-limit draft and leaves the file untouched', async () => {
     const { skill, file } = skillAt('old')
     const before = readFileSync(file, 'utf8')
-    const output = await call({ name: 'demo-skill', setDescription: 'x'.repeat(501) }, skill)
+    const output = await call({ name: 'demo-skill', setDescription: 'x'.repeat(501), confirm: true }, skill)
 
     expect(output).toContain('未写入')
     expect(output).toContain('超过上限')
@@ -76,20 +89,43 @@ describe('skill_doctor setDescription', () => {
 
   it('refuses multiline text (frontmatter scalar cannot hold it)', async () => {
     const { skill, file } = skillAt('old')
-    const output = await call({ name: 'demo-skill', setDescription: 'first line\nsecond line' }, skill)
+    const output = await call({ name: 'demo-skill', setDescription: 'first line\nsecond line', confirm: true }, skill)
     expect(output).toContain('未写入')
     expect(readFileSync(file, 'utf8')).toContain('description: old')
   })
 
   it('requires a name — batch writes are not allowed through the tool', async () => {
     const { skill } = skillAt('old')
-    const output = await call({ setDescription: 'anything' }, skill)
+    const output = await call({ setDescription: 'anything', confirm: true }, skill)
     expect(output).toContain('写入需要指定技能')
     expect(output).toContain('--fix --apply')
   })
 })
 
 describe('skill_doctor fix', () => {
+  it('returns a fix plan without writing on the first (unconfirmed) call', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'tool-write-bom-plan-'))
+    tmps.push(dir)
+    const file = join(dir, 'SKILL.md')
+    const text = '---\nname: demo-skill\ndescription: Use when the user asks to demo the fixer on a concrete file.\n---\n\n# 用法\n\n正文。\n'
+    writeFileSync(file, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(text, 'utf8')]))
+    const skill: SkillInput = {
+      name: 'demo-skill',
+      description: 'Use when the user asks to demo the fixer on a concrete file.',
+      content: '# 用法\n\n正文。\n',
+      provider: 'filesystem',
+      source: 'filesystem',
+      path: file,
+      invocation: { modelInvocable: true, userInvocable: true },
+    }
+
+    const output = await call({ name: 'demo-skill', fix: true }, skill)
+    // 两阶段：第一次只给试运行报告，BOM 还在文件里。
+    expect(output).toContain('试运行')
+    expect(output).toContain('SD013')
+    expect(readFileSync(file)[0]).toBe(0xef)
+  })
+
   it('strips a BOM and reports what was fixed', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'tool-write-bom-'))
     tmps.push(dir)
@@ -106,7 +142,7 @@ describe('skill_doctor fix', () => {
       invocation: { modelInvocable: true, userInvocable: true },
     }
 
-    const output = await call({ name: 'demo-skill', fix: true }, skill)
+    const output = await call({ name: 'demo-skill', fix: true, confirm: true }, skill)
     expect(output).toContain('自动修复')
     expect(output).toContain('SD013')
     const after = readFileSync(file)
@@ -115,7 +151,7 @@ describe('skill_doctor fix', () => {
 
   it('says there is nothing to auto-fix instead of pretending', async () => {
     const { skill } = skillAt('Short and fine description for a demo skill used in tests.')
-    const output = await call({ name: 'demo-skill', fix: true }, skill)
+    const output = await call({ name: 'demo-skill', fix: true, confirm: true }, skill)
     expect(output).toContain('没有可自动修的内容')
     expect(output).toContain('语义问题只能人工改')
   })

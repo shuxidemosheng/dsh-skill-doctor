@@ -28,7 +28,7 @@ import { renderFixJson, renderFixMarkdown, type UnfixableHit } from './fixer/rep
 import { readDshVersion } from './version-check.js'
 import type { ScanResult, Severity } from './types.js'
 
-const VERSION = '1.4.3'
+const VERSION = '1.5.0'
 
 interface CliOptions {
   readonly paths: string[]
@@ -373,7 +373,7 @@ async function main(): Promise<void> {
       } catch (error) {
         // 归档是旁路：写不进去只往 stderr 报一行，绝不改变退出码。
         process.stderr.write(
-          `skill-doctor: could not write audit record: ${error instanceof Error ? error.message : String(error)}\n`,
+          `dsh-skill-lint: could not write audit record: ${error instanceof Error ? error.message : String(error)}\n`,
         )
       }
     }

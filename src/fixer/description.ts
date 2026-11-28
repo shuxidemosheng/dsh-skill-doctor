@@ -11,9 +11,10 @@
  *    并让用户手动改——宁可退回人工，也不产出一个解析不出来的文件。
  *  - 复验失败（写完读不出来 / 错误数变多）自动回滚，磁盘上不留半成品。
  */
-import { copyFile, readFile, writeFile } from 'node:fs/promises'
+import { readFile } from 'node:fs/promises'
 import { scanSkillFile } from '../scanner/fs-scan.js'
 import { lintSkill } from '../scanner/scan.js'
+import { atomicWriteFile, createBackup } from './apply.js'
 import type { ResolvedConfig } from '../config.js'
 
 /** 一次写入的结果。 */
@@ -97,7 +98,12 @@ export async function setDescription(params: {
     return failed('这个技能没有本地文件（dsh 自带的虚拟技能），改不了。')
   }
 
-  const raw = await readFile(file, 'utf8')
+  let raw: string
+  try {
+    raw = await readFile(file, 'utf8')
+  } catch (error) {
+    return failed(`读文件失败：${error instanceof Error ? error.message : String(error)}`, file)
+  }
   const lines = raw.split('\n')
   const located = locateDescriptionLine(lines)
   if ('error' in located) return failed(located.error, file)
@@ -125,21 +131,61 @@ export async function setDescription(params: {
     return { skillName, file, status: 'planned', beforeLength, afterLength: draft.trim().length }
   }
 
-  const backup = `${file}.bak`
-  await copyFile(file, backup)
-  await writeFile(file, planned, 'utf8')
+  // 写前一致性复检（TOCTOU）：上面 scanSkillFile/lintSkill 是两次 await，期间
+  // 文件可能被编辑器/同步盘改过；直接写会把期间的编辑静默覆盖。
+  let current: string
+  try {
+    current = await readFile(file, 'utf8')
+  } catch (error) {
+    return failed(`写入前读文件失败：${error instanceof Error ? error.message : String(error)}`, file, beforeLength, draft.trim().length)
+  }
+  if (current !== raw) {
+    return failed(
+      '文件在准备过程中又被修改过（与读取时不一致），为避免覆盖你的编辑，本次放弃；请重新运行。',
+      file, beforeLength, draft.trim().length,
+    )
+  }
+
+  // 备份走轮换 + 独占创建（与 apply.ts 同一套）：固定名 .bak 会被第二次写入
+  // 冲掉"最初内容"这份保险；写入走 tmp+rename 原子路径。
+  let backup: string
+  try {
+    backup = await createBackup(file)
+    await atomicWriteFile(file, planned, 'utf8')
+  } catch (error) {
+    return failed(`写入失败（原文件未动）：${error instanceof Error ? error.message : String(error)}`, file, beforeLength, draft.trim().length)
+  }
 
   // 复验：磁盘上这份要能被重新解析，description 确实变成草稿，且错误没变多。
-  const rescanned = await scanSkillFile(file, config.maxFileBytes)
+  let rescanned: Awaited<ReturnType<typeof scanSkillFile>>
+  try {
+    rescanned = await scanSkillFile(file, config.maxFileBytes)
+  } catch {
+    rescanned = undefined
+  }
   if (rescanned === undefined || rescanned.description !== draft.trim()) {
-    await writeFile(file, raw, 'utf8')
-    return failed('写入后复验失败（description 没有变成草稿），已回滚到原内容；备份在 .bak。', file, beforeLength, draft.trim().length)
+    try {
+      await atomicWriteFile(file, raw, 'utf8')
+    } catch (error) {
+      return failed(
+        `复验失败且回滚也失败，请手动用备份覆盖（${backup}）：${error instanceof Error ? error.message : String(error)}`,
+        file, beforeLength, draft.trim().length,
+      )
+    }
+    return failed(`写入后复验失败（description 没有变成草稿），已回滚到原内容；备份在 ${backup}。`, file, beforeLength, draft.trim().length)
   }
   const after = await lintSkill(rescanned, config)
   if (after.errors > beforeLint.errors) {
-    await writeFile(file, raw, 'utf8')
+    try {
+      await atomicWriteFile(file, raw, 'utf8')
+    } catch (error) {
+      return failed(
+        `复验失败且回滚也失败，请手动用备份覆盖（${backup}）：${error instanceof Error ? error.message : String(error)}`,
+        file, beforeLength, draft.trim().length,
+      )
+    }
     return failed(
-      `写入后错误数变多（${beforeLint.errors} → ${after.errors}），已回滚；备份在 .bak。`,
+      `写入后错误数变多（${beforeLint.errors} → ${after.errors}），已回滚；备份在 ${backup}。`,
       file, beforeLength, draft.trim().length,
     )
   }

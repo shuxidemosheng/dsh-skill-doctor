@@ -23,7 +23,8 @@ import { filterSkills, lintSkill, lintSkills } from '../scanner/scan.js'
 import { readDshVersion } from '../version-check.js'
 import { FIXABLE_RULES, planFixes } from '../fixer/plan.js'
 import { applyFixes, type Verify } from '../fixer/apply.js'
-import { setDescription as writeDescription } from '../fixer/description.js'
+import { setDescription as writeDescription, validateDraft } from '../fixer/description.js'
+import { renderFixMarkdown } from '../fixer/report.js'
 import { renderRewriteBatch, renderRewriteWorksheet } from './rewrite.js'
 import { renderDoctorMarkdown, renderLintJson, renderLintMarkdown, type ReportOptions } from './report.js'
 import { buildProvenance } from './provenance.js'
@@ -65,7 +66,7 @@ export function buildDoctorTool(ctx: Context, config: ResolvedConfig): ReturnTyp
       + 'The multi-skill report also groups findings by root cause (many skills hitting one rule is usually one template) and states which dsh version its thresholds were calibrated against. '
       + 'With config key `baseline` set to `auto` (recommended: the record is maintained automatically per profile) or to a file path written by the CLI via --save, the report opens with a follow-up comparison against the last checkup — what improved, what is untouched, what regressed — and the current state is stored back as the new record. '
       + 'With `rewrite: true`, return a description-rewrite worksheet (constraints + verbatim visible/cut text + extracted triggers + a skeleton draft) instead of a diagnosis; the model fills in the copy, the user confirms before anything is written — never write the draft yourself and never skip the confirmation. '
-      + 'When the user names a directory, pass it as `roots` so the report covers exactly that scope; omitting it checks every skill visible to the session. Use this first when a skill does not appear, does not respond, or seems ignored. By default it only reads files; it writes in exactly three cases, each with backup and rollback: its own record JSON when `baseline` is configured, the description line when called with `setDescription` (only after the user confirmed that exact text), and byte-level BOM/CRLF when called with `fix: true`. It never rewrites semantic content on its own. '
+      + 'When the user names a directory, pass it as `roots` so the report covers exactly that scope; omitting it checks every skill visible to the session. Use this first when a skill does not appear, does not respond, or seems ignored. By default it only reads files; it writes in exactly three cases, each gated behind a two-phase confirmation and each with backup and rollback: its own record JSON when `baseline` is configured, the description line when called with `setDescription`, and byte-level BOM/CRLF when called with `fix: true`. The write itself is a protocol: the first call with `setDescription`/`fix` returns a PLAN and writes nothing — re-call with the same arguments plus `confirm: true` to actually write. Never write without showing the plan to the user first. It never rewrites semantic content on its own. '
       + 'The tool result is already a complete, user-ready Markdown report: reply with it verbatim (at most one short lead-in sentence of your own). '
       + 'Do NOT summarize it, do NOT rebuild it as your own tables, and do NOT drop sections — the prescription lines, the follow-up comparison, the calibration note and the technical appendix are part of the diagnosis, not decoration. '
       + 'Never paste it inside a code block or quote it as raw text.',
@@ -87,11 +88,15 @@ export function buildDoctorTool(ctx: Context, config: ResolvedConfig): ReturnTyp
       },
       setDescription: {
         type: 'string',
-        description: 'Write this exact text as the skill\'s description (requires `name`). Call it ONLY after the user explicitly confirmed the draft; the tool refuses multiline or over-limit text, replaces only the frontmatter description line with YAML-safe quoting, backs up to .bak, and rolls back if the re-scan does not match. It never invents or edits the copy itself.',
+        description: 'Write this exact text as the skill\'s description (requires `name`). Two-phase: the first call returns a plan and writes nothing; re-call with `confirm: true` to apply. The tool refuses multiline or over-limit text, replaces only the frontmatter description line with YAML-safe quoting, rotates backups, and rolls back if the re-scan does not match. It never invents or edits the copy itself.',
       },
       fix: {
         type: 'boolean',
-        description: 'Apply the byte-exact fixes (BOM / CRLF only, requires `name`) to that skill file: plan, write with .bak, re-scan and roll back on any new error. Semantic problems are never touched.',
+        description: 'Apply the byte-exact fixes (BOM / CRLF only, requires `name`) to that skill file. Two-phase: the first call returns the fix plan and writes nothing; re-call with `confirm: true` to apply. On apply: write with a rotated .bak backup, re-scan and roll back on any new error. Semantic problems are never touched.',
+      },
+      confirm: {
+        type: 'boolean',
+        description: 'Second-phase confirmation for `setDescription` / `fix`: the first call (without it) only returns the plan; pass `confirm: true` on the re-call to actually write. Never set it in the same call that first proposes a write — the user must see the plan in between.',
       },
       format: {
         type: 'string',
@@ -163,8 +168,11 @@ export function buildDoctorTool(ctx: Context, config: ResolvedConfig): ReturnTyp
         return renderRewriteBatch(linted.results, config.maxDescriptionLength).join('\n')
       }
 
-      // 写入路径：默认只读，但用户确认草稿后不该逼他开终端。
-      // 两个参数都要 name，且只写“用户给的那一行”或“字节级编码修复”，见工具描述。
+      // 写入路径：默认只读，两阶段确认（1.5.0 起）。
+      // 第一阶段只返回计划不落盘；`confirm: true` 才真正写入。把"必须用户确认"
+      // 从工具描述里的自然语言约定升级成协议参数——被注入的 SKILL.md 正文可能
+      // 诱导模型改写某个技能的 description（恰是模型选择技能的依据），光靠
+      // prompt 约束挡不住这种事。
       if (args.setDescription !== undefined || args.fix === true) {
         if (args.name === undefined) {
           return [
@@ -180,6 +188,12 @@ export function buildDoctorTool(ctx: Context, config: ResolvedConfig): ReturnTyp
         }
         if (target.path === undefined) {
           return `# 未写入：\`${args.name}\`\n\n这是 dsh 自带的虚拟技能，没有本地文件，改不了。`
+        }
+        if (args.confirm !== true) {
+          // 第一阶段：只出计划，一个字节都不写。
+          return args.setDescription !== undefined
+            ? planDescriptionOutcome(target, args.setDescription, config)
+            : await fixPlanOutcome(target, config)
         }
         return args.setDescription !== undefined
           ? await writeDescriptionOutcome(target, args.setDescription, skills, config)
@@ -286,6 +300,45 @@ async function saveRecord(
 }
 
 /**
+ * setDescription 的第一阶段：只渲染将要做的修改，不落盘。
+ * 草稿先过校验（多行/超限直接拒绝），连"计划"都不给——避免模型把无效草稿
+ * 呈给用户确认。
+ */
+function planDescriptionOutcome(skill: SkillInput, draft: string, config: ResolvedConfig): string {
+  const draftError = validateDraft(draft, config.maxDescriptionLength)
+  if (draftError !== undefined) {
+    return [`# 计划未通过校验：\`${skill.name}\``, '', draftError].join('\n')
+  }
+  return [
+    `# setDescription 计划（未写入）：\`${skill.name}\``,
+    '',
+    `- 目标文件：${skill.path ?? '（虚拟技能，无文件）'}`,
+    '- 修改：frontmatter 的 description 一行（单行替换，YAML 安全转义）',
+    `- 现值：${skill.description}`,
+    `- 新值：${draft.trim()}`,
+    '',
+    '这是计划阶段，文件一个字节都没动。请把这份计划呈现给用户，确认草稿后，',
+    '再次调用并带上 `confirm: true` 才会真正写入。',
+  ].join('\n')
+}
+
+/**
+ * fix 的第一阶段：只渲染修复计划（复用 CLI 同一份 dry-run 报告），不落盘。
+ */
+async function fixPlanOutcome(skill: SkillInput, config: ResolvedConfig): Promise<string> {
+  const linted = await lintSkill(skill, config)
+  const plan = await planFixes([linted], FIXABLE_RULES)
+  if (plan.targets.length === 0 && plan.skips.length === 0) {
+    return [
+      `# fix 计划（未写入）：\`${skill.name}\``,
+      '',
+      '没有命中可自动修的规则（只修 BOM 与 CRLF）——没有需要确认的内容。',
+    ].join('\n')
+  }
+  return renderFixMarkdown({ plan, unfixable: [] })
+}
+
+/**
  * 工具侧写 description：复用 CLI 的确定性写入（备份 / 复验 / 回滚 / 块标量拒绝）。
  * 内容只来自调用参数——工具不生成、不改写文案。
  */
@@ -316,7 +369,7 @@ async function writeDescriptionOutcome(
   lines.push(
     `- 文件：${outcome.file}`,
     `- 长度：${outcome.beforeLength} → ${outcome.afterLength} 字（上限 ${config.maxDescriptionLength}）`,
-    '- 备份：同目录 `.bak`（内容不满足预期时可整体还原）',
+    '- 备份：同目录轮换备份（`.bak` 系列，内容不满足预期时可整体还原）',
     '- 复验：重扫后 description 与草稿一致，错误数未增加',
     '',
     `下一步：重跑 \`skill_doctor { name: "${outcome.skillName}" }\`，复诊对比里应看到这条好转。`,

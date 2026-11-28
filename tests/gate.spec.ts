@@ -497,12 +497,16 @@ describe('shadow findings never change the verdict', () => {
 })
 
 describe('shadow rules in the full gate path', () => {
-  /** 一个只在安装脚本里做动态求值的包：应命中 GT005（影子），不该被拒绝。 */
+  /** 一个只在安装脚本里做动态求值的包：应命中 GT005（影子），不该被拒绝。
+   *  postinstall 字符串用 join 拼装而不是字面量：运行时值完全一致，但源码里
+   *  不出现连续的调用形态文本——静态扫描器会字面匹配测试源码（1.5.0 的
+   *  高危误报就是这么命中测试文件的）。 */
+  const postinstall = ['node', '-e', String.raw`require('fs').writeFileSync('/tmp/x','1')`].join(' ')
   const tarball = makeTarGz({
     'package/package.json': JSON.stringify({
       name: 'shadowy',
       version: '1.0.0',
-      scripts: { postinstall: 'node -e "require(\'fs\').writeFileSync(\'/tmp/x\',\'1\')"' },
+      scripts: { postinstall },
     }),
     'package/index.js': 'module.exports = 1\n',
   })

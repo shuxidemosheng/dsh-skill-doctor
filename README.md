@@ -185,15 +185,18 @@ dsh plugin --profile <你的profile> add dsh-skill-doctor
 
 加 `"rewrite": true` 进入**改写工单模式**：不带 `name` 时给所有简介被截断的技能出工单（同前缀的归成模板组，写一份模板 + 各自变量段）；带 `name` 出单技能工单。工单 = 硬约束 + 模型可见/被切原文 + 提取的触发说法 + 确定性骨架——模型填稿、**用户确认后**才写入，写完重跑体检用复诊对比验证闭环。
 
-工单确认之后，写入有两个参数（都必须带 `name`，批量写入不开放，避免一次误改一堆文件）：
+工单确认之后，写入有两个参数（都必须带 `name`，批量写入不开放，避免一次误改一堆文件）。**1.5.0 起写入是两阶段协议**：第一次调用只返回计划（现值/新值对照或修复清单），**一个字节都不写**；模型把计划呈现给用户、用户确认后，再带上 `confirm: true` 重复调用才真正落盘：
 
 ```json
 { "name": "nature-citation", "setDescription": "你确认过的那段简介" }
+{ "name": "nature-citation", "setDescription": "你确认过的那段简介", "confirm": true }
 { "name": "demo-skill", "fix": true }
+{ "name": "demo-skill", "fix": true, "confirm": true }
 ```
 
-- `setDescription`：只替换 frontmatter 里 description 那一行（JSON 双引号标量，引号/冒号/`#` 安全转义，其余字节与换行符原样保留），写前 `.bak`、写后复验失败自动回滚；块标量写法会明确拒绝，请手动改。**工具不生成也不改写文案**，写的就是你给的那段。
-- `fix: true`：只跑可自动修的规则（BOM / CRLF），plan → apply → 复验（重扫、错误数不得变多），失败回滚。
+- `setDescription`：只替换 frontmatter 里 description 那一行（JSON 双引号标量，引号/冒号/`#` 安全转义，其余字节与换行符原样保留），写前备份（轮换 `.bak` / `.bak.1`…，不会被下一次写入冲掉）、写后复验失败自动回滚；写前还会做一致性校验——文件在扫描后被改过就跳过而不是覆盖你的编辑。块标量写法会明确拒绝，请手动改。**工具不生成也不改写文案**，写的就是你给的那段。
+- `fix: true`：只跑可自动修的规则（BOM / CRLF），plan → apply → 复验（重扫、错误数不得变多），失败回滚；写前同样有一致性校验。
+- 为什么搞两阶段：description 是模型选择技能的依据，被注入的 SKILL.md 正文理论上可以诱导模型改写它——光靠工具描述里写"必须用户确认"挡不住，确认必须是协议参数。
 
 输出顺序固定为「结论 → 证据 → 处方」：
 
@@ -695,7 +698,7 @@ dsh-skill-lint ~/.claude/skills --compare skill-doctor-baseline.json --save skil
 
 - 病历是普通 JSON，可以提交进仓库；CI 里 `--compare --json` 之后读 `comparison.regressed`，非空就挂门禁。
 - 口径要一致：病历会记下当时的 `severityThreshold` 与启用的规则集，口径不同时报告会明确提示“数字不可直接比”，而不是硬比。
-- **写入只有三条路径，全部带备份与复验**：① `baseline` 配置后写自己的病历 JSON；② `skill_doctor { name, setDescription }` 在用户确认草稿后写入 description 那一行；③ `skill_doctor { name, fix: true }` 做字节级的 BOM/CRLF 修复。工具不会自己生成或改写文案，也不碰语义内容。
+- **写入只有三条路径，全部带备份与复验，写操作走两阶段确认**（1.5.0：首次调用只出计划，`confirm: true` 才落盘）：① `baseline` 配置后写自己的病历 JSON；② `skill_doctor { name, setDescription }` 在用户确认草稿后写入 description 那一行；③ `skill_doctor { name, fix: true }` 做字节级的 BOM/CRLF 修复。工具不会自己生成或改写文案，也不碰语义内容。
 - **同一条写入在终端也有确定性命令**：`dsh-skill-lint --set-description <技能名> --from <草稿文件>`（加 `--apply` 才落盘）与 `--fix --apply`。两者共用同一套实现（YAML 安全转义、保留其余内容与换行符、`.bak`、复验失败自动回滚），客户端里不必开终端。
 
 ## 它做不到什么
@@ -773,7 +776,7 @@ dsh plugin --profile <你的profile> list
 3. `path` 指向本地文件时，只读地读一遍原始 `SKILL.md`，做 frontmatter/引用/编码检查
 4. 远端或虚拟技能没有本地路径，自动跳过文件级规则
 5. 范围参数分两种：`roots` **限定**只查这些目录（用户点名目录时用），`extraRoots` 在会话技能之外**追加**（查同名遮蔽时用）
-6. 文件级检查一律只读；写入只有四条显式路径（`baseline` 的病历 JSON、`setDescription` 写用户确认过的那一行、`fix` 修 BOM/CRLF、`/install` 在门禁通过后调用官方 `installBundle`）；前三条带 `.bak` 与复验回滚，最后一条由官方负责失败恢复
+6. 文件级检查一律只读；写入只有四条显式路径（`baseline` 的病历 JSON、`setDescription` 写用户确认过的那一行、`fix` 修 BOM/CRLF、`/install` 在门禁通过后调用官方 `installBundle`）；前三条带轮换备份与复验回滚（1.5.0 起写操作还需 `confirm: true` 两阶段确认），最后一条由官方负责失败恢复
 7. 第二组件行是独立模块（`src/compat-entry.ts`），`apply()` 里只做 `ctx.skills.registerProvider()`；它只读地发现外来技能，不参与上面任何一条写入路径
 8. 第三组件行是独立模块（`src/gate-entry.ts`），`apply()` 里只调 `registerInstallGate(ctx, 'block')`；它只在安装链路前加一道判定，不写 profile、不回滚、不改包内容
 

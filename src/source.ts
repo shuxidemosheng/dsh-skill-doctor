@@ -103,7 +103,8 @@ function buildSource(): Record<string, unknown> {
     name: SOURCE_NAME,
     // 排在技能（2）之后，避免把最常用的技能挤下去。
     order: 8,
-    candidates: async (_session: unknown, { query }: { query: string }) => {
+    // 宿主异常调用（第二参缺席）时解构会同步 throw 打进调用方——参数给默认值兜底。
+    candidates: async (_session: unknown, { query = '' }: { query?: string } = {}) => {
       const keyword = query.trim()
       return DOCTOR_CANDIDATES
         .filter(candidate => keyword.length === 0
@@ -117,10 +118,12 @@ function buildSource(): Record<string, unknown> {
     subscribeLexicon: () => () => {},
     // 没有可打开的源文件，点 chip 不做事。
     openReference: () => false,
-    onPick: ({ candidate }: { candidate: { name: string } }) => {
+    onPick: ({ candidate }: { candidate?: { name: string } } = {}) => {
       // 菜单项给的是中文名，落进输入框要换成 ASCII token（否则变不成 chip）。
-      const matched = DOCTOR_CANDIDATES.find(entry => entry.name === candidate.name)
-      return { text: `/${matched?.token ?? candidate.name} ` }
+      // candidate 缺席时回退空名：不 throw，返回无害的空引用。
+      const name = candidate?.name ?? ''
+      const matched = DOCTOR_CANDIDATES.find(entry => entry.name === name)
+      return { text: `/${matched?.token ?? name} ` }
     },
     codec: { serialize: async (ref: string) => serializeRef(ref) },
   }

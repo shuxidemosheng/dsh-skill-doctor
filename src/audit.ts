@@ -20,7 +20,7 @@
  * 3. **修剪有上界。** 单条 64 KB / 总量 20 MB / 5000 条 / 180 天，
  *    任一超标都从最旧的开始删。不设定时器，写入时顺带检查。
  */
-import { appendFile, mkdir, readFile, stat, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { dshHome } from './plugins/scan.js'
 
@@ -265,11 +265,21 @@ export async function appendEntry(
   if (size <= MAX_TOTAL_BYTES) return { pruned: { removed: 0, kept: 0, freedBytes: 0 } }
 
   // 超限才读全文重写；平时不碰，避免每次安装都整文件读一遍。
+  // 重写走 tmp+rename 原子路径：崩溃/磁盘满不会留下半截归档。
+  // 已知可接受：两个入口（CLI --gate 与插件页门禁）并发 append+trim 是
+  // read-modify-write，可能互吞条目——归档是旁路数据，偶发丢失可接受。
   const before = await readFile(path, 'utf8')
   const entries = parseEntries(before)
   const { kept, removed } = pruneEntries(entries)
   const rebuilt = kept.map(serializeEntry).join('')
-  await writeFile(path, rebuilt, 'utf8')
+  const tmp = `${path}.tmp-${process.pid}`
+  try {
+    await writeFile(tmp, rebuilt, 'utf8')
+    await rename(tmp, path)
+  } catch (error) {
+    try { await rm(tmp, { force: true }) } catch { /* 清理失败忽略 */ }
+    throw error
+  }
   return {
     pruned: {
       removed,

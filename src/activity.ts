@@ -26,6 +26,9 @@ export interface ActivityEntry {
   readonly detail: string
   /** 是否已经拿到结果。 */
   readonly done: boolean
+  /** 明确的技能名：仅当 `skill` 工具参数带非空字符串 `name` 字段才有。
+   *  统计只认这个字段（detail 可能是 path/占位符截断），宁可不记不记错。 */
+  readonly skillName?: string
 }
 
 /** 面板顶部的累计数字。 */
@@ -81,6 +84,25 @@ function summarizeArgs(raw: unknown): string {
   return keys.length === 0 ? '' : `(${keys.slice(0, 3).join(', ')}${keys.length > 3 ? '…' : ''})`
 }
 
+/**
+ * 从参数里取明确的技能名：只在 `name` 字段是非空字符串时才算。
+ * detail 走 DETAIL_KEYS 的兜底链（path/占位符都可能），拿它当统计键会把
+ * 错误的名字写进使用统计——与"宁可少记不记错"的原则相悖。
+ */
+function extractSkillName(raw: unknown): string | undefined {
+  if (typeof raw !== 'string' || raw.trim().length === 0) return undefined
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown> | null
+    if (parsed === null || typeof parsed !== 'object') return undefined
+    const name = parsed.name
+    if (typeof name !== 'string') return undefined
+    const trimmed = name.trim()
+    return trimmed.length > 0 ? trimmed : undefined
+  } catch {
+    return undefined
+  }
+}
+
 /** 从节点集合里取出对话节点；两种历史形态都兼容。 */
 function nodesOf(snapshot: unknown): unknown[] {
   const value = snapshot as { nodes?: unknown; legacy?: { nodes?: unknown } } | undefined
@@ -130,12 +152,14 @@ export function collectActivity(snapshot: unknown): ActivityEntry[] {
       const callId = String(call.callId)
       if (seen.has(callId)) continue
       seen.add(callId)
+      const skillName = extractSkillName(call.argsRaw)
       entries.push({
         callId,
         tool: call.name,
         kind: kindOf(call.name),
         detail: summarizeArgs(call.argsRaw),
         done: finished.has(callId),
+        ...(skillName === undefined ? {} : { skillName }),
       })
     }
   }
@@ -157,6 +181,16 @@ export function mergeActivity(
   if (next.length === 0) return [...previous]
   const known = new Map(previous.map(entry => [entry.callId, entry]))
   const merged = [...previous]
+  // 结果滚出会话窗口的旧条目：callId 连调用节点一起被挤出本轮解析，状态从此
+  // 不可观察——降级为 done，不再永远"执行中"（调用节点还在窗口内时不会触发；
+  // next 为空的快照在上面的 early-return 挡住，瞬时空快照不会误降级）。
+  const visible = new Set(next.map(entry => entry.callId))
+  for (let index = 0; index < merged.length; index++) {
+    const entry = merged[index]!
+    if (!entry.done && !visible.has(entry.callId)) {
+      merged[index] = { ...entry, done: true }
+    }
+  }
   for (const entry of next) {
     const old = known.get(entry.callId)
     if (old === undefined) {
@@ -358,9 +392,18 @@ export function usageSummary(record: UsageRecord): {
   }
 }
 
-/** 从一批活动里挑出“技能加载”且带名字的（去重由调用方的 callId 合并保证）。 */
+/**
+ * 从一批活动里挑出“技能加载”且带明确技能名的（去重由调用方的 callId 合并保证）。
+ * 只认 `skillName` 字段——detail 可能是 path/占位符截断，拿它当统计键会把
+ * 错误的名字写进使用统计。
+ */
 export function skillLoadNames(entries: readonly ActivityEntry[]): string[] {
-  return entries.filter(entry => entry.kind === 'skill' && entry.detail.length > 0).map(entry => entry.detail)
+  return entries
+    .filter((entry): entry is ActivityEntry & { readonly skillName: string } =>
+      entry.kind === 'skill'
+      && typeof entry.skillName === 'string'
+      && entry.skillName.length > 0)
+    .map(entry => entry.skillName)
 }
 
 // ---------- 面板位置（可拖动 + 记住位置） ----------

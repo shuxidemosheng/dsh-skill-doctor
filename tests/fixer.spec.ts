@@ -138,8 +138,10 @@ describe('applyFixes', () => {
 
     const outcomes = await applyFixes([target], async () => [])
 
+    // 1.5.0 起写前先做一致性校验（重读文件与 before 比对）：文件不存在时
+    // 这一歩先失败，错误消息从"备份失败"变成"写入前读文件失败"。
     expect(outcomes[0]!.status).toBe('failed')
-    expect(outcomes[0]!.error).toMatch(/备份失败/)
+    expect(outcomes[0]!.error).toMatch(/写入前读文件失败/)
     // 失败时不能凭空造出备份文件。
     await expect(stat(`${missing}.bak`)).rejects.toThrow()
   })

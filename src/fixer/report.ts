@@ -34,6 +34,7 @@ function skillCell(names: readonly string[]): string {
 function outcomeCell(outcome: FixOutcome): string {
   if (outcome.status === 'applied') return '已修复'
   if (outcome.status === 'rolled-back') return '**已回滚**（复验不过）'
+  if (outcome.status === 'skipped-stale') return '**跳过**（文件在扫描后被修改，避免覆盖你的编辑）'
   return '**失败**'
 }
 
@@ -88,7 +89,7 @@ export function renderFixMarkdown(input: FixReportInput): string {
     lines.push('# 技能修复（已应用）', '')
     lines.push(
       `**结论：${applied} 个文件修好了`
-        + (failed === 0 ? '，没有失败。' : `，${failed} 个失败或已回滚。`)
+        + (failed === 0 ? '，没有失败。' : `，${failed} 个失败、回滚或跳过。`)
         + '**',
       '',
     )

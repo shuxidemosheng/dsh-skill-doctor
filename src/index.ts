@@ -15,7 +15,10 @@
  *  - 绝不 export default（Loader 的 unwrapExports 会折叠模块并丢掉 inject）；
  *  - apply() 内不做 IO；配置非法时 warn + return，绝不阻断会话创建；
  *  - 工具名撞车时先查 ctx.tools.get，确定性让位；
- *  - 只读技能文件，不执行技能里的脚本，不修改任何文件。
+ *  - 技能文件本体默认只读；仅有的三类写入（病历 JSON、setDescription 的
+ *    description 单行、BOM/CRLF 字节修复）都要求显式参数并带备份回滚，
+ *    1.5.0 起走两阶段确认（先出计划，`confirm: true` 才落盘）；
+ *  - 不执行技能里的脚本。
  *
  * @module dsh-skill-doctor
  */
